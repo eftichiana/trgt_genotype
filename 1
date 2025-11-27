@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+import os
+import subprocess
+import sys
+
+# -------------------------------
+# Run commands safely
+# -------------------------------
+def run_cmd(cmd, check=True):
+    """
+    Run a shell command and return (exit_code, stdout, stderr).
+    Python 3.6 does NOT support text=True, so we use universal_newlines=True.
+    """
+    try:
+        result = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True
+        )
+        if check and result.returncode != 0:
+            print("\n!!! ERROR running command:", " ".join(cmd))
+            print(result.stderr)
+            sys.exit(1)
+        return result.returncode, result.stdout, result.stderr
+    except FileNotFoundError:
+        return 1, "", f"Command not found: {cmd[0]}"
+
+
+# -------------------------------
+# Ask yes/no questions safely
+# -------------------------------
+def ask_yes_no(question):
+    while True:
+        ans = input(question + " (y/n): ").strip().lower()
+        if ans in ("y", "yes"):
+            return True
+        if ans in ("n", "no"):
+            return False
+        print("Please enter y or n.")
+
+
+# -------------------------------
+# Ask for file path with extension validation
+# -------------------------------
+def ask_for_file(label, extensions):
+    """
+    Ask user for a file path.
+    Validate:
+      - file exists
+      - file extension matches one of extensions
+    """
+    if isinstance(extensions, str):
+        extensions = (extensions,)
+
+    while True:
+        path = input(f"Enter path to {label} ({', '.join(extensions)}): ").strip()
+
+        if not os.path.isfile(path):
+            print("File does not exist. Please try again.")
+            continue
+
+        if not any(path.lower().endswith(ext) for ext in extensions):
+            print(f"File extension must be one of: {', '.join(extensions)}. Please try again.")
+            continue
+
+        return path
+
+
+# -------------------------------
+# Main pipeline
+# -------------------------------
+def main():
+    print("=== Interactive TRGT Genotype Pipeline ===")
+    print("This tool will guide you step-by-step.\n")
+
+    print("Required tools: trgt, samtools, bcftools")
+    if not ask_yes_no("Are all required tools already loaded and available in your PATH?"):
+        print("\nPlease load them manually (e.g., 'module load trgt samtools bcftools')")
+        print("Then run this script again.\n")
+        sys.exit(1)
+
+    # Ask BAM file
+    bam = ask_for_file("BAM file", (".bam",))
+
+    # Check/create BAM index
+    bai = bam + ".bai"
+    if not os.path.isfile(bai):
+        print("\nBAM index (.bai) not found.")
+        if ask_yes_no("Do you want to create BAM index using samtools index?"):
+            print("Creating BAM index...")
+            run_cmd(["samtools", "index", bam])
+            print("Index created:", bai)
+    else:
+        print("BAM index found:", bai)
+
+    # Ask reference genome FASTA (.fa, .fasta, .fna)
+    genome = ask_for_file("reference genome FASTA", (".fa", ".fasta", ".fna"))
+
+    # Ask TRGT catalog (.json, .bed, .bed.gz)
+    catalog = ask_for_file("TRGT catalog", (".json", ".bed", ".bed.gz"))
+
+    # Ask output directory
+    while True:
+        outdir = input("\nEnter output directory path (will be created if missing): ").strip()
+        if outdir == "":
+            print("Please enter a valid path.")
+            continue
+        if not os.path.exists(outdir):
+            try:
+                os.makedirs(outdir)
+                print("Created directory:", outdir)
+            except Exception as e:
+                print("Error creating directory:", str(e))
+                continue
+        break
+
+    # Ask sample name
+    sample_name = input("\nEnter sample name (no spaces): ").strip()
+
+    # Ask threads
+    while True:
+        threads_str = input("Enter number of threads to use [default 1]: ").strip()
+        if threads_str == "":
+            threads = "1"
+            break
+        elif threads_str.isdigit() and int(threads_str) > 0:
+            threads = threads_str
+            break
+        else:
+            print("Please enter a positive integer.")
+
+    # Construct output prefix path
+    output_prefix = os.path.join(outdir, sample_name)
+
+    # Run TRGT genotype command
+    cmd = [
+        "trgt", "genotype",
+        "--genome", genome,
+        "--reads", bam,
+        "--repeats", catalog,
+        "--output-prefix", output_prefix,
+        "--sample-name", sample_name,
+        "--threads", threads
+    ]
+
+    print("\nRunning TRGT genotype...")
+    run_cmd(cmd)
+    print("TRGT genotype completed.")
+
+    trgt_output_vcf = output_prefix + ".vcf.gz"
+    trgt_output_bam = output_prefix + ".spanning.bam"
+
+    print("VCF:", trgt_output_vcf)
+    print("Spanning BAM:", trgt_output_bam)
+
+    # Sorting option
+    if ask_yes_no("\nDo you want to sort the VCF and BAM outputs?"):
+        # Sort VCF
+        sorted_vcf = output_prefix + ".sorted.vcf.gz"
+        print("\nSorting VCF...")
+        run_cmd(["bcftools", "sort", "-Oz", "-o", sorted_vcf, trgt_output_vcf])
+        print("VCF sorted:", sorted_vcf)
+
+        # Index VCF
+        if ask_yes_no("Create VCF index (.csi)?"):
+            run_cmd(["bcftools", "index", "-f", sorted_vcf])
+            print("VCF index created:", sorted_vcf + ".csi")
+
+        # Sort BAM
+        sorted_bam = output_prefix + ".spanning.sorted.bam"
+        print("\nSorting BAM...")
+        run_cmd(["samtools", "sort", "-o", sorted_bam, trgt_output_bam])
+        print("BAM sorted:", sorted_bam)
+
+        # Index BAM
+        if ask_yes_no("Create BAM index (.bai)?"):
+            run_cmd(["samtools", "index", sorted_bam])
+            print("BAM index created:", sorted_bam + ".bai")
+
+    print("\n=== Pipeline completed successfully ===")
+
+
+# Entry point
+if __name__ == "__main__":
+    main()
